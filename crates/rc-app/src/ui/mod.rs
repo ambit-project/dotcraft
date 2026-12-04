@@ -3,6 +3,7 @@
 
 pub mod debug_window;
 pub mod docker_services;
+pub mod services;
 pub mod dependency_diagram;
 pub mod database_window;
 pub mod dialogs;
@@ -18,6 +19,7 @@ pub mod git;
 pub mod generate;
 pub mod main_menu;
 pub mod markdown;
+pub mod xaml_preview;
 pub mod merge;
 pub mod monitoring;
 pub mod grpc_client;
@@ -50,8 +52,8 @@ pub const STATUS_H: f32 = 30.0;
 
 pub fn frame(app: &mut DotCraftApp, ui: &mut Ui, editor_actions: Vec<Action>) {
     let ctx = ui.ctx().clone();
-    if app.remote.pump() {
-        app.remote_folder_opened();
+    for output in app.remote.pump() {
+        app.handle_remote(output);
     }
     status::tick_notices(app, &ctx);
     let p = rc_kit::pal(ui);

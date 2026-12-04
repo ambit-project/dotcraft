@@ -113,6 +113,8 @@ pub enum Action {
     Run,
     Debug,
     AttachProcess,
+    /// Opens the dashboard of the running Aspire app host.
+    OpenAspireDashboard,
     StopRun,
     RunTests,
     StepOver,
@@ -140,6 +142,8 @@ pub enum Action {
     TogglePresentationMode,
     ToggleDistractionFreeMode,
     ToggleZenMode,
+    /// Git › Annotate with Git Blame (no default shortcut, like Rider).
+    AnnotateWithGitBlame,
 }
 
 impl Action {
@@ -202,6 +206,7 @@ impl Action {
                 | Run
                 | Debug
                 | AttachProcess
+                | OpenAspireDashboard
                 | StopRun
                 | RunTests
                 | StepOver
@@ -226,6 +231,7 @@ impl Action {
                 | TogglePresentationMode
                 | ToggleDistractionFreeMode
                 | ToggleZenMode
+                | AnnotateWithGitBlame
         )
     }
 }

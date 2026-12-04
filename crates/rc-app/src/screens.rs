@@ -527,14 +527,110 @@ fn screens_git() {
     h.render().unwrap().save(out.join("git-dark.png")).unwrap();
     {
         let app = h.state_mut();
-        let (path, text) = (calc.clone(), app.docs.active_doc().unwrap().editor.buffer.rope().to_string());
-        app.vcs.toggle_blame(&path, text, &mut app.docs);
+        app.vcs.toggle_blame(&calc, &mut app.docs);
     }
     run_frames(&mut h, "blame", |a| a.docs.active_doc().unwrap().editor.annotations.is_some());
     h.render().unwrap().save(out.join("blame-dark.png")).unwrap();
     h.state_mut().vcs.open_diff("src/Shop.Core/PriceCalculator.cs");
     run_frames(&mut h, "diff", |a| a.vcs.diff.is_some());
     h.render().unwrap().save(out.join("diff-dark.png")).unwrap();
+}
+
+/// A click (or right-click) at `p`, as kittest input.
+fn click_at(h: &mut Harness<'static, DotCraftApp>, p: egui::Pos2, button: egui::PointerButton) {
+    h.input_mut().events.push(egui::Event::PointerMoved(p));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: p, button, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+}
+
+#[test]
+#[ignore = "Requires a GPU; writes Git blame captures (gutter menu, annotations, Code Vision authors) to target/snapshots"]
+fn screens_blame() {
+    let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(repo.path()).unwrap().join("Shop");
+    assert!(std::process::Command::new("cp").args(["-R", fixtures().join("Shop").to_str().unwrap(), root.to_str().unwrap()]).status().unwrap().success());
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&root).output().unwrap().status.success(), "{args:?}");
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.name", "Ada Lovelace"]);
+    run(&["config", "user.email", "ada@example.com"]);
+    run(&["add", "."]);
+    run(&["commit", "-q", "--date", "2026-10-01T09:00:00+0200", "-m", "Initial shop"]);
+    // Grace changes the shipping rule: Calculate and the class get a second author.
+    let calc = root.join("src/Shop.Core/PriceCalculator.cs");
+    let text = std::fs::read_to_string(&calc).unwrap();
+    std::fs::write(&calc, text.replace("taxable >= FreeShippingThreshold ? 0m", "subtotal >= FreeShippingThreshold ? 0m")).unwrap();
+    run(&["-c", "user.name=Grace Hopper", "-c", "user.email=grace@example.com", "commit", "-q", "--date", "2026-11-20T16:30:00+0100", "-am", "Ship free from the subtotal\n\nThe threshold ignores discounts, so coupons never cost free shipping."]);
+
+    let mut app = test_app(home.path(), true);
+    app.settings.roslyn_path = Some("/nonexistent".into());
+    app.open_workspace(&root.join("Shop.sln"));
+    app.open_file(&calc);
+    // An unsaved edit in DiscountFor: its label says "You".
+    {
+        let doc = app.docs.active_doc_mut().unwrap();
+        let t = doc.editor.buffer.rope().to_string();
+        let at = doc.editor.buffer.rope().byte_to_char(t.find("return 5m;").unwrap() + "return ".len());
+        doc.editor.replace(at, at + 2, "5.00m");
+    }
+    let mut h = harness(app, vec2(1280.0, 800.0));
+    let authors = |a: &DotCraftApp| a.docs.active_doc().unwrap().editor.code_vision.iter().filter(|v| v.kind == rc_editor::CodeVisionKind::Author).count();
+    run_frames(&mut h, "author labels", |a| authors(a) >= 4 && !a.vcs.log.is_empty());
+    // The class's label, hovered: its authors.
+    h.state_mut().docs.active_doc_mut().unwrap().editor.goto(9, 0);
+    h.run_steps(4);
+    let caret = h.state().caret_screen.unwrap();
+    let row = h.state().editor_config.font.size * 1.32 * h.state().editor_config.font.line_spacing;
+    h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(caret.x + 24.0, caret.y - row * 1.5)));
+    h.run_steps(60);
+    h.render().unwrap().save(out.join("blame-authors-dark.png")).unwrap();
+
+    // Right-click on a line number: the gutter menu.
+    h.state_mut().docs.active_doc_mut().unwrap().editor.goto(19, 0);
+    h.run_steps(4);
+    let caret = h.state().caret_screen.unwrap();
+    click_at(&mut h, egui::pos2(caret.x - 56.0, caret.y - 6.0), egui::PointerButton::Secondary);
+    let label = rc_kit::i18n::tr("Annotate with Git Blame");
+    h.get_by_label(label);
+    h.render().unwrap().save(out.join("blame-gutter-menu-dark.png")).unwrap();
+    h.get_by_label(label).click();
+    run_frames(&mut h, "annotations", |a| a.docs.active_doc().unwrap().editor.annotations.is_some());
+
+    // Hovering an annotation shows its commit (sweep left from the text to the column).
+    h.state_mut().docs.active_doc_mut().unwrap().editor.goto(29, 0);
+    h.run_steps(4);
+    let caret = h.state().caret_screen.unwrap();
+    let tooltip = egui::Id::new("blame_tooltip");
+    let mut x = caret.x - 60.0;
+    while x > 0.0 && h.ctx.memory(|m| m.area_rect(tooltip)).is_none() {
+        h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(x, caret.y - 6.0)));
+        h.run_steps(2);
+        x -= 12.0;
+    }
+    assert!(h.ctx.memory(|m| m.area_rect(tooltip)).is_some(), "no blame tooltip");
+    h.run_steps(3);
+    h.render().unwrap().save(out.join("blame-annotations-dark.png")).unwrap();
+    // Right-click on the annotation column: Close Annotations.
+    click_at(&mut h, egui::pos2(x + 12.0, caret.y - 6.0), egui::PointerButton::Secondary);
+    h.get_by_label(rc_kit::i18n::tr("Close Annotations"));
+    h.render().unwrap().save(out.join("blame-annotation-menu-dark.png")).unwrap();
+    h.get_by_label(rc_kit::i18n::tr("Close Annotations")).click();
+    h.run_steps(3);
+    assert!(h.state().docs.active_doc().unwrap().editor.annotations.is_none());
+    // The editor's own menu: Git › Annotate with Git Blame.
+    click_at(&mut h, egui::pos2(caret.x + 300.0, caret.y - 6.0), egui::PointerButton::Secondary);
+    // (The menu's entry, not the Git tool window's stripe button.)
+    h.get_all_by_label(rc_kit::i18n::tr("Git")).find(|n| n.rect().left() > caret.x).unwrap().click();
+    h.run_steps(6);
+    h.get_by_label(rc_kit::i18n::tr("Annotate with Git Blame"));
+    h.render().unwrap().save(out.join("blame-editor-menu-dark.png")).unwrap();
 }
 
 #[test]
@@ -882,6 +978,91 @@ fn screens_show_all_files() {
     h.run_steps(3);
     assert!(h.state().explorer.show_all);
     h.render().unwrap().save(out.join("show-all-files-dark.png")).unwrap();
+}
+
+/// An Aspire solution folder (app host, API, web front end) whose projects are only read
+/// statically, and sample resources as its app host's resource service reports them.
+pub fn aspire_sample(root: &Path) -> Vec<rc_dotnet::aspire::Resource> {
+    use rc_dotnet::aspire::resources::{ResourceCommand, ResourceProperty, ResourceUrl};
+    let write = |rel: &str, text: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("Shop.AppHost/Shop.AppHost.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net10.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Aspire.Hosting.AppHost\" Version=\"17.0.0\" />\n  </ItemGroup>\n</Project>\n");
+    write("Shop.AppHost/AppHost.cs", "var builder = DistributedApplication.CreateBuilder(args);\n\nvar cache = builder.AddRedis(\"cache\");\n\nvar api = builder.AddDotnetProject(\"apiservice\", \"../Shop.ApiService/Shop.ApiService.csproj\")\n    .WithHttpHealthCheck(\"/health\");\n\nbuilder.AddDotnetProject(\"webfrontend\", \"../Shop.Web/Shop.Web.csproj\")\n    .WithExternalHttpEndpoints()\n    .WithReference(cache)\n    .WithReference(api)\n    .WaitFor(api);\n\nbuilder.Build().Run();\n");
+    write("Shop.AppHost/Properties/launchSettings.json", "{ \"profiles\": { \"https\": { \"commandName\": \"Project\", \"applicationUrl\": \"https://localhost:17175\" } } }");
+    write("Shop.ApiService/Shop.ApiService.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n");
+    write("Shop.Web/Shop.Web.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n");
+    let command = |name: &str, enabled: bool| ResourceCommand { name: name.into(), display_name: name.into(), enabled, ..Default::default() };
+    let url = |u: &str| ResourceUrl { url: u.into(), ..Default::default() };
+    let project = |name: &str, display: &str, file: &str, urls: Vec<ResourceUrl>, health: rc_dotnet::aspire::Health| rc_dotnet::aspire::Resource {
+        name: name.into(),
+        resource_type: "Project".into(),
+        display_name: display.into(),
+        state: Some("Running".into()),
+        urls,
+        commands: vec![command("resource-start", false), command("resource-stop", true), command("resource-restart", true)],
+        properties: vec![ResourceProperty { name: "project.path".into(), value: root.join(file).display().to_string(), ..Default::default() }],
+        health: Some(health),
+        ..Default::default()
+    };
+    vec![
+        rc_dotnet::aspire::Resource {
+            name: "cache-qzmkx2".into(),
+            resource_type: "Container".into(),
+            display_name: "cache".into(),
+            state: Some("Running".into()),
+            urls: vec![url("tcp://localhost:6379")],
+            commands: vec![command("resource-stop", true), command("resource-restart", true)],
+            health: Some(rc_dotnet::aspire::Health::Healthy),
+            ..Default::default()
+        },
+        project("apiservice-hvbaw3", "apiservice", "Shop.ApiService/Shop.ApiService.csproj", vec![url("https://localhost:7426"), url("http://localhost:5500")], rc_dotnet::aspire::Health::Healthy),
+        project("webfrontend-c8kd1p", "webfrontend", "Shop.Web/Shop.Web.csproj", vec![url("https://localhost:7166")], rc_dotnet::aspire::Health::Unhealthy),
+    ]
+}
+
+#[test]
+#[ignore = "Requires a GPU; writes target/snapshots/aspire-services-*.png"]
+fn screens_aspire() {
+    let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(home.path()).unwrap().join("Shop");
+        let resources = aspire_sample(&root);
+        let mut app = test_app(home.path(), dark);
+        app.settings.roslyn_path = Some("/nonexistent".into());
+        app.open_workspace(&root);
+        app.open_file(&root.join("Shop.AppHost/AppHost.cs"));
+        let config = app.runner.configs.iter().find(|c| crate::aspire::is_app_host(c)).cloned().expect("app host configuration");
+        app.runner.selected = app.runner.configs.iter().position(|c| *c == config).unwrap();
+        app.aspire.demo(&config, resources, "https://localhost:17175/login?t=5b1c0e7a9d2f4b3c");
+        app.aspire.demo_logs("apiservice-hvbaw3", &[
+            "\x1b[32minfo\x1b[0m: Microsoft.Hosting.Lifetime[14]",
+            "      Now listening on: https://localhost:7426",
+            "\x1b[32minfo\x1b[0m: Microsoft.Hosting.Lifetime[0]",
+            "      Application started. Press Ctrl+C to shut down.",
+            "\x1b[32minfo\x1b[0m: Microsoft.AspNetCore.Hosting.Diagnostics[1]",
+            "      Request starting HTTP/2 GET https://localhost:7426/weatherforecast",
+        ]);
+        // Docker's state is faked so the capture does not depend on the machine.
+        app.docker_services.loaded = true;
+        app.docker_services.unavailable = Some(crate::docker_services::Unavailable { installed: true, details: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?".into() });
+        app.dock.show(crate::toolwindow::ToolWindow::Services);
+        app.dock.sizes.insert(crate::toolwindow::ToolWindow::Services, 430.0);
+        let mut h = harness(app, vec2(1440.0, 900.0));
+        h.run_steps(6);
+        let suffix = if dark { "dark" } else { "light" };
+        h.render().unwrap().save(out.join(format!("aspire-services-{suffix}.png"))).unwrap();
+        if dark {
+            h.state_mut().aspire.selection = Some(crate::aspire::Selection::Host);
+            h.run_steps(4);
+            h.render().unwrap().save(out.join("aspire-host-dark.png")).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -2065,25 +2246,36 @@ fn screens_remote() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
     std::fs::create_dir_all(&out).unwrap();
     let connection = rc_core::settings::RemoteConnection {
-        wsl: false,
         host: "dev@build-box".into(),
         agent: crate::ui::remote_explorer::DEFAULT_AGENT.into(),
         folder: "/home/dev/src/Shop".into(),
         dotnet: "dotnet".into(),
+        ..Default::default()
     };
     for dark in [true, false] {
         let suffix = if dark { "dark" } else { "light" };
-        // File › Open Remote Folder…, after a failed attempt.
+        // File › Open Remote Folder…, while DotCraft copies its agent over.
         let home = tempfile::tempdir().unwrap();
         let mut app = test_app(home.path(), dark);
         app.remote.form = connection.clone();
-        app.remote.form_error_for_test("remote agent disconnected\nbash: line 1: /home/dev/.cargo/bin/dotcraft-remote-agent: No such file or directory");
+        app.remote.connecting_for_test(rc_remote::deploy::Step::Uploading);
         app.dialog = Some(crate::ui::dialogs::Dialog::RemoteConnect);
         let mut h = harness(app, vec2(1280.0, 800.0));
         h.run_steps(4);
         h.render().unwrap().save(out.join(format!("remote-connect-{suffix}.png"))).unwrap();
+        // The agent could not be installed: the manual install, with Custom path.
+        h.state_mut().remote.cancel_connect();
+        h.state_mut().remote.form_error_for_test(
+            "could not download https://github.com/javy-fernandez/dotcraft/releases/download/v0.7.1/rc-remote-0.7.1-linux-arm64.tar.gz: curl: (6) Could not resolve host: github.com\ncould not download the agent's checksum",
+            true,
+        );
+        h.run_steps(4);
+        h.render().unwrap().save(out.join(format!("remote-deploy-failed-{suffix}.png"))).unwrap();
+        h.state_mut().remote.form.custom_agent = true;
+        h.run_steps(4);
+        h.render().unwrap().save(out.join(format!("remote-custom-agent-{suffix}.png"))).unwrap();
 
-        // The folder open: its tree in the Explorer, a file previewed in the editor area.
+        // The folder open: its tree in the Explorer, a file edited in the editor area.
         let home = tempfile::tempdir().unwrap();
         let mut app = test_app(home.path(), dark);
         app.remote.open_for_test(
@@ -2096,22 +2288,28 @@ fn screens_remote() {
                 ("/home/dev/src/Shop/Shop.Api", vec![("Controllers", true), ("Program.cs", false), ("Shop.Api.csproj", false), ("appsettings.json", false)]),
             ],
         );
-        app.remote.preview_for_test(
-            "/home/dev/src/Shop/Shop.Api/Program.cs",
-            "var builder = WebApplication.CreateBuilder(args);\n\nbuilder.Services.AddControllers();\n\nvar app = builder.Build();\n\napp.MapControllers();\napp.Run();\n",
-        );
+        // The file's local copy, open in an ordinary editor tab.
+        let mirror = home.path().join("mirror/home/dev/src/Shop/Shop.Api/Program.cs");
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        std::fs::write(&mirror, "var builder = WebApplication.CreateBuilder(args);\n\nbuilder.Services.AddControllers();\n\nvar app = builder.Build();\n\napp.MapControllers();\napp.Run();\n").unwrap();
+        app.docs.open(&mirror).unwrap();
+        app.remote.select_for_test("/home/dev/src/Shop/Shop.Api/Program.cs");
         app.remote.sdks_for_test(&["8.0.428", "10.0.100"]);
+        app.remote.preparing_language_for_test();
         app.dock.show(crate::toolwindow::ToolWindow::Explorer);
         let mut h = harness(app, vec2(1280.0, 800.0));
         h.run_steps(4);
         h.render().unwrap().save(out.join(format!("remote-explorer-{suffix}.png"))).unwrap();
-        // A failed remote build: its output in the editor area, beside the preview tab.
-        h.state_mut().remote.output_for_test(
-            "dotnet build",
-            1,
-            "  Determining projects to restore...\n  All projects are up-to-date for restore.\n/home/dev/src/Shop/Shop.Api/Program.cs(7,5): error CS0103: The name 'ap' does not exist in the current context [/home/dev/src/Shop/Shop.Api/Shop.Api.csproj]\n\nBuild FAILED.\n\n    0 Warning(s)\n    1 Error(s)\n",
-        );
-        h.run_steps(4);
+        // A failed remote build: its output streamed into a console tab.
+        {
+            use crate::ui::remote_explorer::RemoteOutput;
+            let app = h.state_mut();
+            app.handle_remote(RemoteOutput::Console(1, "dotnet build Shop.Api.csproj".into()));
+            app.handle_remote(RemoteOutput::ConsoleText(1, "  Determining projects to restore...\n  All projects are up-to-date for restore.\n".into(), false));
+            app.handle_remote(RemoteOutput::ConsoleText(1, "/home/dev/src/Shop/Shop.Api/Program.cs(7,5): error CS0103: The name 'ap' does not exist in the current context [/home/dev/src/Shop/Shop.Api/Shop.Api.csproj]\n\nBuild FAILED.\n\n    0 Warning(s)\n    1 Error(s)\n".into(), false));
+            app.handle_remote(RemoteOutput::ConsoleDone(1, Some(1)));
+        }
+        h.run_steps(6);
         h.render().unwrap().save(out.join(format!("remote-build-{suffix}.png"))).unwrap();
         // The connection dropped: the tree stays, with Reconnect.
         h.state_mut().remote.lose_for_test("remote agent disconnected\nClient loop: send disconnect: Broken pipe");
@@ -2728,4 +2926,146 @@ fn screens_proto_and_grpc_client() {
         h.run_steps(4);
         h.render().unwrap().save(out.join(format!("grpc-client-error-{suffix}.png"))).unwrap();
     }
+}
+
+/// Evaluation without side effects in the Debug window, against rc-dap's scripted adapter: a
+/// watch and an object held back ("click to evaluate"), a held hover, the Variables context
+/// menu (evaluation toggles and the entries netcoredbg cannot support) and the settings.
+#[test]
+#[ignore = "Requires a GPU and python3; writes target/snapshots/debugger-views-*.png"]
+fn screens_debugger_views() {
+    use rc_dap::{AdapterCommand, Breakpoints, DebugOptions, DebugSession, DebugTarget, EvalPolicy, LaunchConfig};
+    let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rc-dap/tests/fake_adapter.py");
+    let calc = fixtures().join("Shop/src/Shop.Core/PriceCalculator.cs");
+    for dark in [true, false] {
+        let suffix = if dark { "dark" } else { "light" };
+        let home = tempfile::tempdir().unwrap();
+        let mut app = test_app(home.path(), dark);
+        app.settings.debugger_property_evaluation = false;
+        app.settings.roslyn_path = Some("/nonexistent".into());
+        app.open_workspace(&fixtures().join("Shop/Shop.sln"));
+        app.debugger.eval_policy = EvalPolicy { implicit_calls: false, method_calls: true };
+        let mut adapter = AdapterCommand::new("python3", rc_dap::netcoredbg::Origin::Settings);
+        adapter.prefix = vec!["-u".into(), script.display().to_string(), home.path().join("requests.jsonl").display().to_string(), "late".into()];
+        let target = DebugTarget::Launch(LaunchConfig { program: "/usr/bin/dotnet".into(), args: vec!["app.dll".into()], cwd: "/w".into(), env: Vec::new() });
+        let mut session = DebugSession::start(adapter, target, DebugOptions::default(), Breakpoints::new(), Waker::noop());
+        session.set_eval_policy(app.debugger.eval_policy);
+        session.add_watch("x * 10");
+        session.add_watch("order.Customer");
+        app.debugger.session = Some(session);
+        app.debugger.name = "Shop.Cli".into();
+        app.debugger.expanded.insert("s:Locals/order".into());
+        app.open_file(&calc);
+        app.dock.show(crate::toolwindow::ToolWindow::Debug);
+        app.dock.sizes.insert(crate::toolwindow::ToolWindow::Debug, 300.0);
+        let mut h = harness(app, vec2(1200.0, 760.0));
+        run_frames(&mut h, "the stop", |a| {
+            let Some(s) = a.debugger.session.as_ref().filter(|s| s.state().is_stopped()) else { return false };
+            s.watches().iter().all(|w| !matches!(w.value, rc_dap::WatchValue::Evaluating)) && s.scopes(10).is_some_and(|sc| s.variables(sc[0].variables_reference).is_some())
+        });
+        // The scripted adapter stops in /w/Calc.cs, which does not exist: showing the
+        // execution point reports it. Not part of what this capture shows.
+        h.state_mut().notices.clear();
+        h.run_steps(2);
+        let doc = h.state().docs.active_doc().unwrap().editor.id;
+        h.state_mut().debugger.hover_held = Some((doc, 0, egui::pos2(420.0, 300.0), "order.Customer".into()));
+        h.run_steps(4);
+        h.render().unwrap().save(out.join(format!("debugger-views-{suffix}.png"))).unwrap();
+        h.state_mut().debugger.clear_hover();
+        h.get_by_label("order").click_secondary();
+        h.run_steps(4);
+        h.render().unwrap().save(out.join(format!("debugger-views-menu-{suffix}.png"))).unwrap();
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        if dark {
+            h.state_mut().dialog = Some(crate::ui::dialogs::Dialog::Settings { draft: Box::new(h.state().settings.clone()), page: crate::ui::dialogs::SettingsPage::Tools });
+            h.run_steps(4);
+            let browse = h.get_all_by_label(rc_kit::i18n::tr("Browse…")).next().unwrap().rect().center();
+            h.input_mut().events.push(egui::Event::PointerMoved(browse));
+            h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -260.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE });
+            h.run_steps(20);
+            h.render().unwrap().save(out.join("debugger-views-settings-dark.png")).unwrap();
+            h.state_mut().dialog = None;
+        }
+        h.state_mut().debugger.stop();
+        h.run_steps(2);
+    }
+}
+
+#[test]
+#[ignore = "Requires a GPU, the .NET SDK and the Avalonia packages (nuget.org); writes target/snapshots/xaml-preview-*.png"]
+fn screens_xaml_preview() {
+    use crate::xaml_preview::{Preview, Stage};
+    let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    // The Avalonia fixture, built in a copy so the repository stays clean.
+    let tmp = tempfile::Builder::new().prefix("dotcraft-avalonia").tempdir().unwrap();
+    let dir = dunce::canonicalize(tmp.path()).unwrap().join("AvaloniaOrders");
+    copy_tree(&fixtures().join("AvaloniaOrders"), &dir);
+    let view = dir.join("Views/MainWindow.axaml");
+    fn preview(a: &DotCraftApp) -> Option<&Preview> {
+        a.docs.active_doc().and_then(|d| a.xaml_previews.map.get(&d.editor.id))
+    }
+    let home = tempfile::tempdir().unwrap();
+    for dark in [true, false] {
+        let suffix = if dark { "dark" } else { "light" };
+        let mut app = test_app(home.path(), dark);
+        app.open_path(&dir);
+        app.open_file(&view);
+        let mut h = harness(app, vec2(1440.0, 900.0));
+        if dark {
+            // Not built yet: the preview offers to build the application.
+            run_frames(&mut h, "the project", |a| matches!(preview(a).map(|p| &p.stage), Some(Stage::NeedsBuild(_))));
+            h.render().unwrap().save(out.join("xaml-preview-build-dark.png")).unwrap();
+            let outs = h.state_mut().runner.build(&dir.join("Orders.csproj"), rc_dotnet::BuildAction::Build);
+            crate::ui::run_windows::handle_outputs(h.state_mut(), outs);
+            run_frames(&mut h, "the build", |a| a.runner.build.as_ref().is_some_and(|b| b.result.is_some() || b.failed.is_some()));
+            assert!(h.state().runner.build.as_ref().and_then(|b| b.result.as_ref()).is_some_and(|r| r.success));
+            if h.state().dock.is_open(crate::toolwindow::ToolWindow::Build) {
+                h.state_mut().dock.toggle(crate::toolwindow::ToolWindow::Build);
+            }
+        }
+        // The rendered window.
+        run_frames(&mut h, "a frame", |a| preview(a).is_some_and(|p| p.texture.is_some() && !p.updating));
+        h.render().unwrap().save(out.join(format!("xaml-preview-{suffix}.png"))).unwrap();
+        if !dark {
+            continue;
+        }
+        // A typo: the error under the view (which keeps the last frame) and in the editor.
+        let doc = h.state_mut().docs.active_doc_mut().unwrap();
+        let at = doc.editor.buffer.rope().to_string().find("<TextBox").unwrap() + 1;
+        doc.editor.replace(at, at + "TextBox".len(), "TextBx");
+        run_frames(&mut h, "the error", |a| preview(a).is_some_and(|p| p.error.is_some()));
+        let error = preview(h.state()).and_then(|p| p.error.clone()).unwrap();
+        assert_eq!((error.line, error.column), (Some(8), Some(6)), "{error:?}");
+        assert!(h.state().docs.active_doc().unwrap().editor.diagnostics.iter().any(|d| d.message.contains("TextBx")));
+        h.render().unwrap().save(out.join("xaml-preview-error-dark.png")).unwrap();
+        // Closing the file (which saves it, so the typo is undone first) kills its previewer.
+        let doc = h.state_mut().docs.active_doc_mut().unwrap();
+        doc.editor.replace(at, at + "TextBx".len(), "TextBox");
+        let pid = match preview(h.state()).map(|p| &p.stage) {
+            Some(Stage::Running(r)) => r.host.pid(),
+            _ => panic!("the previewer is not running"),
+        };
+        let i = h.state().docs.active.unwrap();
+        h.state_mut().close_tab(i);
+        h.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        #[cfg(unix)]
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0, "the previewer is still running");
+    }
+    // .NET MAUI: no previewer exists, the pane says so.
+    let maui = dir.join("Views/OrdersPage.xaml");
+    std::fs::write(&maui, "<ContentPage xmlns=\"http://schemas.microsoft.com/dotnet/2021/maui\"\n             xmlns:x=\"http://schemas.microsoft.com/winfx/2009/xaml\">\n  <Label Text=\"Orders\" />\n</ContentPage>\n").unwrap();
+    let mut app = test_app(home.path(), true);
+    app.open_file(&maui);
+    let mut h = harness(app, vec2(1280.0, 800.0));
+    h.run_steps(4);
+    h.get_by_label("No preview for .NET MAUI");
+    h.render().unwrap().save(out.join("xaml-preview-maui-dark.png")).unwrap();
 }

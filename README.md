@@ -40,7 +40,7 @@ DotCraft takes its layout and keyboard from JetBrains Rider's New UI — islands
 
 | Edit | Build and debug | Navigate and review |
 | --- | --- | --- |
-| A custom editor with tree-sitter highlighting, folding, multi-caret editing and Roslyn semantic colors, completion, signature help, quick fixes, rename and inlay hints. | Build, run and test (xUnit, NUnit, MSTest) with the dotnet CLI; debug console and ASP.NET apps with netcoredbg; manage NuGet packages. | Search Everywhere, Find in Files, recent files and locations, an integrated terminal, and Git: changes, commit, branches, side-by-side diff, gutter marks and blame. |
+| A custom editor with tree-sitter highlighting, folding, multi-caret editing and Roslyn semantic colors, completion, signature help, quick fixes, rename and inlay hints. | Build, run and test (xUnit, NUnit, MSTest) with the dotnet CLI; debug console and ASP.NET apps with netcoredbg, and .NET Aspire app hosts with all their services; manage NuGet packages. | Search Everywhere, Find in Files, recent files and locations, an integrated terminal, and Git: changes, commit, branches, side-by-side diff, gutter marks and blame. |
 
 ### Code intelligence
 
@@ -71,6 +71,8 @@ The explorer has two tabs. **Solution** shows the solution's projects; **Files**
 
 The debugger uses [netcoredbg](https://github.com/Samsung/netcoredbg) (MIT), downloaded on first use. It supports line and conditional breakpoints, step over/into/out, Run to Cursor, threads and frames, a lazily expanded variables tree, watches, Evaluate Expression, values on hover and stopping on exceptions.
 
+Evaluation without side effects: with **Allow property evaluation and other implicit function calls** off (Settings › Tools, or the Variables toolbar and context menu), hovers, watches and the Variables tree never run property getters, indexers or user-defined operators. netcoredbg runs getters for every member it reads or lists, so DotCraft only sends expressions it can prove harmless (locals, literals and arithmetic on primitive values) and objects are expanded on request; the rest shows *Evaluation disabled: may have side effects (click to evaluate)*. **Allow method calls in watches** does the same for calls, `new` and assignments. Data breakpoints and the memory view are not available: netcoredbg does not implement them, so their menu entries are disabled.
+
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/debug-dark.png" alt="Paused on a conditional breakpoint with frames, watches and variables"></td>
@@ -82,7 +84,17 @@ The debugger uses [netcoredbg](https://github.com/Samsung/netcoredbg) (MIT), dow
   </tr>
 </table>
 
+### .NET Aspire
+
+An Aspire app host (a project with `IsAspireHost`, the `Aspire.AppHost.Sdk` or the `Aspire.Hosting.AppHost` package) gets run configurations with the Aspire icon, one per launch profile. **Run** starts it like any project; its console links the dashboard login URL, and **Open Dashboard** (Run window, Services window, **Run › Open Aspire Dashboard**) opens it.
+
+**Debug** debugs the app host and every .NET project it starts: DotCraft acts as the IDE of Aspire's [IDE execution protocol](https://github.com/dotnet/aspire/blob/main/docs/specs/IDE-execution.md), the one Visual Studio and Rider use, so the orchestrator asks DotCraft to launch each service and each one runs under its own netcoredbg session from its first line. The Debug window shows one tab per process; a service that stops at a breakpoint comes to the front. The services' output still reaches the dashboard.
+
+The **Services** window lists the app host's resources (projects, containers, executables) with their state, health and endpoints, streamed from the app host's resource service (the one the dashboard reads), with Start, Stop and Restart and each resource's console. The `aspire` CLI is not needed.
+
 ### Git
+
+Right-click the line numbers (or use **Git › Annotate with Git Blame**) to show who last changed each line; hover an annotation for its commit, click it to find the commit in the Git log, and right-click the column to close it. Code Vision shows the last author of each C# declaration, with "+N" when others changed it too (**Settings › Editor › Show code authors in Code Vision**).
 
 <table>
   <tr>
@@ -94,6 +106,12 @@ The debugger uses [netcoredbg](https://github.com/Samsung/netcoredbg) (MIT), dow
     <td align="center"><sub>Blame in the gutter.</sub></td>
   </tr>
 </table>
+
+### XAML preview
+
+`.axaml` files, and `.xaml` files of Avalonia projects, open beside a live preview, switched with the Editor / Editor and Preview / Preview buttons at the top right as for Markdown. DotCraft runs Avalonia's own previewer (`Avalonia.Designer.HostApp` from the project's Avalonia package, the one Rider and the Avalonia extensions use) inside the built application: build the project once (the preview has a Build button), then the view follows your typing. XAML errors show under the view with their line, and in the editor and the Problems window. The bar under the preview zooms (fit, 100%, in and out) and offers a build when the code changed since the last one; the previewer restarts by itself after a build. XAML in a class library is previewed inside an application of the solution that references it.
+
+.NET MAUI, WPF and WinUI have no previewer outside Visual Studio's designers, so their XAML files show a note instead: run the app to see them.
 
 ### Unity projects
 
@@ -121,12 +139,32 @@ The workspace is indexed in the background when it opens (900 files take about a
 
 **New Changeset…** (the explorer's and a SQL editor's context menu, inside a Liquibase `db/` folder) creates what a project's `db/scripts/new-ddl.sh`, `new-data.sh` and `new-module-routine.sh` do: a DDL or data changeset with today's next number (`changelog/<yyyy>/1-ddl/<yyyymmdd>-<nn>-<slug>.sql`, data optionally `context:dev`), or a module's view, procedure or function (`changelog/modules/<nn>-<module>/<kind>s/<schema>.<name>.sql`, `runOnChange:true`, switching to the module owner's role), with its `CHANGELOG.md` entry. **Module** adds another module: `changelog/modules/<nn>-<module>/` (the next free number after the highest below 90) and the DDL changeset of its schemas (`<module>`, `<module>_app`, optionally `<module>_public`, `<module>_internal`, owned by the module owner, the contract's usage and default privileges for the API's role, with rollbacks). The author and the owner's role are read from the project's existing changesets (`CHANGESET_AUTHOR` overrides the author), so it works in projects without the scripts too.
 
+### Remote development over SSH and WSL
+
+**File › Open Remote Folder…** opens a folder on another machine over SSH, or inside a WSL distribution. DotCraft talks to a small agent there (`dotcraft-remote-agent`) through your `ssh` client and its configuration (keys, ssh-agent, `~/.ssh/config`, known_hosts) or through `wsl.exe`. It cannot answer password or new host key prompts, so connect once from a terminal first.
+
+The agent installs itself: on connect DotCraft asks the machine for its system (`uname`) and looks for `~/.dotcraft/remote/<version>/`, where `<version>` is DotCraft's own, so app and agent always match. When it is missing, the machine downloads `rc-remote-<version>-<platform>.tar.gz` from the GitHub release with curl or wget; if it cannot reach GitHub, DotCraft downloads the archive and copies it over the connection. Either way the archive must match its published SHA-256 before it is unpacked. Agents exist for Linux x64 and ARM64 (statically linked, any distribution) and macOS. To use another agent, a dev build for instance, choose **Agent › Custom path** in the dialog; the dialog shows how to build one by hand with `cargo install --locked --git https://github.com/javy-fernandez/dotcraft --tag v<version> rc-remote`.
+
+The back end runs on the remote machine, like Rider's: the C# language server (Roslyn) and the debugger (netcoredbg) are installed there the first time, in `~/.dotcraft/remote/roslyn/<version>/` and `~/.dotcraft/remote/netcoredbg/<release>/` (DotCraft downloads them for the remote platform and copies them over; netcoredbg is the release the remote glibc runs), and they work on the remote files with the remote SDK. Everything goes through the one agent connection, which streams process input and output.
+
+With the folder open:
+
+- DotCraft copies the folder (without `bin`, `obj`, `.git` and tool caches) to a local mirror, so files open in ordinary editor tabs. A file is fetched again when it opens, and every save goes back to the remote machine; a save that would overwrite a change made there meanwhile is refused.
+- Code insight comes from Roslyn on the remote machine: diagnostics, completion, hover, parameter info, go to declaration (other files, framework sources), find usages, rename across files, quick fixes and formatting.
+- **Build**, **Test** and **SDK Info** run `dotnet` there on the selected project or solution, with the output streamed into a console tab; **Stop** ends the whole process tree on the remote machine. Paths in the output open the files.
+- **Debug** builds the selected project there and debugs it with the remote netcoredbg in the Debug window: breakpoints set in the editor, stepping, the stack, variables, watches and evaluation.
+- **Run** starts `dotnet run` in a terminal tab over SSH or WSL, with live output and input; closing the tab stops it. The Terminal tool window opens shells on the remote machine, in the folder.
+- **Find in Files** searches the local copy; replacements are saved back like edits.
+
+Not remote yet: Git (use git in a remote terminal), Search Everywhere, run configurations and launch profiles (Debug launches the project's program directly), and files changed on the remote machine are not reloaded until they are opened again. Roslyn needs the .NET 10 runtime on the remote machine.
+
 ## Requirements
 
 - macOS 11 or later (Apple Silicon or Intel), Windows 10/11 (x64 or ARM64, DirectX 12), or Linux with glibc 2.35+ (x64 or ARM64; Vulkan or OpenGL ES, X11 or Wayland).
 - The [.NET SDK](https://dotnet.microsoft.com/download) 8 or later. DotCraft looks in the default install locations and on `PATH`; another location can be set in **Settings › Tools**.
 - Git on `PATH` for the Git features.
 - For Unity projects, optionally the Unity Editor installed with Unity Hub (to use **Open in Unity Editor**).
+- For remote folders, an OpenSSH client (or WSL on Windows). The remote machine runs Linux (x64 or ARM64) or macOS with the .NET SDK (and the .NET 10 runtime for code insight) and `tar`; curl or wget and `sha256sum` or `shasum` let it download the agent itself.
 - An internet connection the first time you open a C# file or start debugging, unless the language server and netcoredbg are already installed (their paths can be set in **Settings › Tools**).
 
 The interface is available in English, Spanish, German, French, Japanese, Polish, Brazilian Portuguese and Simplified Chinese.
@@ -196,6 +234,7 @@ DotCraft is a Cargo workspace; each crate has one job:
 | `rc-search` | File index, fuzzy search and Find in Files |
 | `rc-sql` | PostgreSQL files: PostgreSQL's parser (libpg_query), definitions, references, index |
 | `rc-term` | Terminal emulator (alacritty_terminal) |
+| `rc-remote` | Remote folder agent, its protocol and its installation over SSH and WSL |
 | `rc-core` | Settings, sessions, workspace, background work |
 
 See [docs/architecture.md](docs/architecture.md) and [docs/performance.md](docs/performance.md).

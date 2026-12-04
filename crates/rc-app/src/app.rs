@@ -150,6 +150,8 @@ pub struct DotCraftApp {
     user_secrets: crate::user_secrets::UserSecrets,
     pub docker_services: crate::docker_services::DockerServices,
     pub csharpier: crate::csharpier::Csharpier,
+    /// The Aspire app host started from the IDE and its resources (Services window).
+    pub aspire: crate::aspire::Aspire,
     pub docker_runs: crate::docker_runs::DockerRuns,
     pub continuous: crate::continuous_testing::ContinuousTesting,
     pub benchmarks: crate::benchmarks::Benchmarks,
@@ -199,6 +201,8 @@ pub struct DotCraftApp {
     doc_watch_dirs: Vec<PathBuf>,
     /// Actions waiting for the UI pass (from the native menu or global shortcuts).
     pub pending: Vec<Action>,
+    /// Console tabs of remote commands: their key → terminal tab.
+    pub remote_consoles: std::collections::HashMap<u64, u64>,
     /// Give the editor keyboard focus on the next frame.
     pub focus_editor: bool,
     /// Back/forward navigation: (file, char offset).
@@ -206,6 +210,8 @@ pub struct DotCraftApp {
     pub nav_forward: Vec<(PathBuf, usize)>,
     /// Parsed Markdown and loaded images of the previews.
     pub md_cache: egui_commonmark::CommonMarkCache,
+    /// Avalonia previewers of the open XAML files.
+    pub xaml_previews: crate::xaml_preview::XamlPreviews,
     applied_dark: Option<bool>,
     applied_zoom: Option<f32>,
     pub shift_taps: (f64, u8, bool),
@@ -293,10 +299,11 @@ impl DotCraftApp {
             user_secrets: crate::user_secrets::UserSecrets::new(waker.clone()),
             docker_services: crate::docker_services::DockerServices::new(waker.clone()),
             csharpier: crate::csharpier::Csharpier::new(waker.clone()),
+            aspire: crate::aspire::Aspire::new(waker.clone()),
             docker_runs: crate::docker_runs::DockerRuns::new(waker.clone()),
             continuous: crate::continuous_testing::ContinuousTesting::new(waker.clone()),
             benchmarks: crate::benchmarks::Benchmarks::new(waker.clone()),
-            debugger: crate::debugger::Debugger::new(waker.clone()),
+            debugger: crate::debugger::Debugger::new(waker.clone()).with_policy(crate::debugger::eval_policy(&settings)),
             window_title: String::new(),
             files: crate::search::Files::new(),
             vcs: crate::vcs::Vcs::new(waker.clone()),
@@ -330,10 +337,12 @@ impl DotCraftApp {
             _filter_watcher: None,
             files_watcher: None,
             pending: Vec::new(),
+            remote_consoles: std::collections::HashMap::new(),
             focus_editor: false,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             md_cache: Default::default(),
+            xaml_previews: Default::default(),
             applied_dark: None,
             applied_zoom: None,
             shift_taps: (0.0, 0, false),
@@ -656,11 +665,83 @@ impl DotCraftApp {
                 self.docker_runs.start(config);
                 self.dock.show(ToolWindow::Run);
             }
+            Some(config) if crate::aspire::is_app_host(&config) => {
+                self.docker_runs.stop();
+                self.docker_runs.active = false;
+                let Some(mut request) = self.runner.request_for(&config) else { return };
+                match self.aspire.start(&config, &mut request, false) {
+                    Ok(()) => {
+                        let outs = self.runner.run_app_with(config, Some(request));
+                        crate::ui::run_windows::handle_outputs(self, outs);
+                    }
+                    Err(error) => self.notify(error, true),
+                }
+            }
             _ => {
                 self.docker_runs.stop();
                 self.docker_runs.active = false;
                 let outs = self.runner.run_selected();
                 crate::ui::run_windows::handle_outputs(self, outs);
+            }
+        }
+    }
+
+    /// The login URL of the running Aspire app host's dashboard.
+    pub fn aspire_dashboard(&self) -> Option<String> {
+        self.aspire.host.as_ref().filter(|h| h.running).and_then(|h| h.dashboard.clone())
+    }
+
+    /// Debugs an Aspire app host and, through its orchestrator, every .NET project it runs.
+    fn debug_app_host(&mut self, config: RunConfig) {
+        let Some(mut request) = self.runner.request_for(&config) else { return };
+        if let Err(error) = self.aspire.start(&config, &mut request, true) {
+            self.notify(error, true);
+            return;
+        }
+        let dotnet = dotnet_path(&self.settings);
+        let outs = self.debugger.start(config, Some(request), &dotnet, self.settings.netcoredbg_path.as_deref(), &self.docs);
+        self.handle_debug(outs);
+    }
+
+    /// Follows the app host (its run or debug session) and does what the orchestrator asks.
+    pub(crate) fn update_aspire(&mut self) {
+        if let Some(host) = &mut self.aspire.host
+            && host.running
+            && host.tracked
+        {
+            let ended = if host.debug {
+                if host.debug_session.is_none() && self.debugger.session.is_some() && self.debugger.name == host.config.name && !self.debugger.session_ended(self.debugger.session_id) {
+                    host.debug_session = Some(self.debugger.session_id);
+                }
+                host.dashboard = host.dashboard.take().or_else(|| self.debugger.dashboard.clone());
+                match host.debug_session {
+                    Some(id) => self.debugger.session_ended(id),
+                    None => self.debugger.downloading.is_none() && !self.debugger.active(),
+                }
+            } else {
+                let run = self.runner.runs.iter().find(|r| r.config == host.config);
+                if let Some(url) = run.and_then(|r| r.urls.first()).filter(|u| u.contains("/login?t=")) {
+                    host.dashboard = Some(url.clone());
+                }
+                !run.is_some_and(|r| r.running())
+            };
+            if ended {
+                // Services the orchestrator asked for do not outlive their app host.
+                if host.debug {
+                    self.debugger.stop_aspire_services();
+                }
+                self.aspire.host_finished();
+            }
+        }
+        let dotnet = dotnet_path(&self.settings);
+        for out in self.aspire.update(&dotnet) {
+            match out {
+                crate::aspire::AspireOutput::DebugService { id, name, request, notifier } => {
+                    let outs = self.debugger.start_aspire_service(id, name, *request, notifier.0, &dotnet, self.settings.netcoredbg_path.as_deref(), &self.docs);
+                    self.handle_debug(outs);
+                }
+                crate::aspire::AspireOutput::StopService(id) => self.debugger.stop_aspire_service(&id),
+                crate::aspire::AspireOutput::Notify(message, error) => self.notify(message, error),
             }
         }
     }
@@ -707,8 +788,54 @@ impl DotCraftApp {
     }
 
     pub fn close_workspace(&mut self) {
+        if self.remote.is_open() {
+            // Remote files are local copies: save them, and wait until they reach the remote
+            // machine.
+            self.save_all_docs();
+            self.remote.pump();
+            self.remote.flush();
+        }
         self.remote.disconnect();
+        self.remote_consoles.clear();
         self.close_local_workspace();
+    }
+
+    /// Carries out what the remote folder asks for (see `RemoteOutput`).
+    pub fn handle_remote(&mut self, output: crate::ui::remote_explorer::RemoteOutput) {
+        use crate::ui::remote_explorer::RemoteOutput;
+        match output {
+            RemoteOutput::Opened => self.remote_folder_opened(),
+            RemoteOutput::Open(path, line, col) => self.open_local_at(&path, line, col),
+            RemoteOutput::Language { root, solution, projects, connect } => self.insight.start_remote(&root, solution.as_deref(), projects, connect),
+            RemoteOutput::Console(key, title) => {
+                let console = crate::runner::Console::new(&self.waker);
+                let id = self.terminals.push(console.term);
+                self.terminals.rename(id, Some(title));
+                self.remote_consoles.insert(key, id);
+                self.dock.show(ToolWindow::Terminal);
+            }
+            RemoteOutput::ConsoleText(key, text, stderr) => {
+                if let Some(tab) = self.remote_consoles.get(&key).and_then(|id| self.terminals.get(*id)) {
+                    let mut text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                    if stderr {
+                        text = format!("\x1b[31m{text}\x1b[0m");
+                    }
+                    tab.session.feed(text.as_bytes());
+                }
+            }
+            RemoteOutput::ConsoleDone(key, code) => {
+                if let Some(tab) = self.remote_consoles.get(&key).and_then(|id| self.terminals.get(*id)) {
+                    let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
+                    let note = trf("Process finished with exit code {code}", &[("code", &code)]);
+                    tab.session.feed(format!("\r\n\x1b[90m{note}\x1b[0m\r\n").as_bytes());
+                }
+            }
+            RemoteOutput::Debug { name, launch, launcher } => {
+                let outs = self.debugger.start_remote(name, launch, launcher, &self.docs);
+                self.handle_debug(outs);
+            }
+            RemoteOutput::Notify(text, error) => self.notify(text, error),
+        }
     }
 
     /// A remote folder has just opened (File › Open Remote Folder…): it replaces the local
@@ -744,6 +871,7 @@ impl DotCraftApp {
         self.insight.stop();
         self.user_secrets.cancel();
         self.docker_runs.clear();
+        self.aspire.clear();
         self.continuous.reset();
         self.benchmarks.reset();
         self.godot_debug_build = None;
@@ -1349,8 +1477,17 @@ impl DotCraftApp {
 
     // ------------------------------------------------------------------ documents
 
-    /// Opens a file in an editor tab, remembering the current place for "Back".
+    /// Opens a file in an editor tab, remembering the current place for "Back". A file of the
+    /// open remote folder is fetched first (it opens when it arrives).
     pub fn open_file(&mut self, path: &Path) {
+        let open = self.docs.list.iter().any(|d| d.path == path);
+        if self.remote.intercept_open(path, 0, 0, open) {
+            return;
+        }
+        self.open_local_file(path);
+    }
+
+    fn open_local_file(&mut self, path: &Path) {
         self.push_nav();
         match self.docs.open(path) {
             Ok(i) => {
@@ -1429,7 +1566,16 @@ impl DotCraftApp {
 
     /// Opens `path` and puts the caret at (line, col).
     pub fn open_at(&mut self, path: &Path, line: usize, col: usize) {
-        self.open_file(path);
+        let open = self.docs.list.iter().any(|d| d.path == path);
+        if self.remote.intercept_open(path, line, col, open) {
+            return;
+        }
+        self.open_local_at(path, line, col);
+    }
+
+    /// [`DotCraftApp::open_at`] for a file on this machine (a remote file's fetched copy).
+    pub fn open_local_at(&mut self, path: &Path, line: usize, col: usize) {
+        self.open_local_file(path);
         if let Some(d) = self.docs.active_doc_mut() {
             d.editor.goto(line, col);
         }
@@ -1490,6 +1636,7 @@ impl DotCraftApp {
     /// Runs an IDE action (global shortcuts, menus, toolbar buttons).
     pub fn run_ide_action(&mut self, ctx: &Context, action: Action) {
         match action {
+            // The editor area shows the remote file while a remote folder is open.
             Action::Save => {
                 if let Some(i) = self.docs.active && !self.docs.list[i].editor.read_only {
                     let path = self.docs.list[i].path.clone();
@@ -1573,6 +1720,10 @@ impl DotCraftApp {
                     s.continue_();
                 }
             }
+            Action::OpenAspireDashboard => match self.aspire_dashboard() {
+                Some(url) => crate::ui::run_windows::open_url(&url),
+                None => self.notify(tr("Run or debug an Aspire app host to open its dashboard"), false),
+            },
             Action::AttachProcess => {
                 self.dialog = Some(Dialog::AttachProcess { pid: String::new(), focus: true });
             }
@@ -1599,6 +1750,7 @@ impl DotCraftApp {
                     Some(RunConfig { kind: ConfigKind::Godot { editor: true, .. }, .. }) => {
                         self.notify(tr("Choose a Godot game or scene configuration to debug"), false);
                     }
+                    Some(config) if crate::aspire::is_app_host(&config) => self.debug_app_host(config),
                     Some(config) => {
                         let dotnet = dotnet_path(&self.settings);
                         let request = self.runner.request_for(&config);
@@ -1633,6 +1785,7 @@ impl DotCraftApp {
                 }
             }
             Action::Commit => self.dock.show(ToolWindow::Commit),
+            Action::AnnotateWithGitBlame => crate::ui::editor_area::toggle_active_blame(self),
             Action::SearchEverywhere | Action::GotoFile | Action::GotoClass | Action::GotoSymbol => {
                 if self.workspace.is_some() {
                     let tab = match action {
@@ -1647,7 +1800,8 @@ impl DotCraftApp {
                 }
             }
             Action::FindInFiles | Action::ReplaceInFiles => {
-                if let Some(root) = self.workspace.as_ref().map(|w| w.ws.root.clone()) {
+                // A remote folder is searched in its local copy (replacements go back on save).
+                if let Some(root) = self.workspace.as_ref().map(|w| w.ws.root.clone()).or_else(|| self.remote.local_root()) {
                     let text = self.docs.active_doc().map(|d| d.editor.selected_text()).filter(|t| !t.is_empty() && !t.contains('\n'));
                     let fif = self.find_in_files.get_or_insert_with(|| crate::search::FindInFiles::new(&root, self.waker.clone(), String::new()));
                     if let Some(t) = text {
@@ -1798,9 +1952,29 @@ impl DotCraftApp {
 
     /// A new terminal tab in `dir` (the workspace folder by default).
     pub fn open_terminal(&mut self, dir: Option<PathBuf>) {
+        // With a remote folder open, the terminal is a shell on that machine.
+        if let Some((program, args, title)) = self.remote.terminal_command() {
+            self.open_remote_session(program, args, title, false);
+            return;
+        }
         let cwd = dir.or_else(|| self.workspace.as_ref().map(|w| w.ws.root.clone()));
         match self.terminals.open(&rc_term::SpawnSpec::shell(cwd), self.waker.clone()) {
             Ok(_) => {
+                self.dock.show(ToolWindow::Terminal);
+                self.focus_terminal = true;
+            }
+            Err(e) => self.notify(trf("Could not start the terminal: {error}", &[("error", &e)]), true),
+        }
+    }
+
+    /// A terminal tab running an SSH or WSL session on the remote machine (a shell, or
+    /// `dotnet run` with `announce_exit`); closing the tab ends it there too.
+    pub fn open_remote_session(&mut self, program: String, args: Vec<String>, title: String, announce_exit: bool) {
+        let mut spec = rc_term::SpawnSpec::command(program, args, None);
+        spec.announce_exit = announce_exit;
+        match self.terminals.open(&spec, self.waker.clone()) {
+            Ok(id) => {
+                self.terminals.rename(id, Some(title));
                 self.dock.show(ToolWindow::Terminal);
                 self.focus_terminal = true;
             }
@@ -2022,6 +2196,7 @@ impl DotCraftApp {
             self.runner.add_godot_project(&root, self.settings.godot_path.as_deref());
         }
         self.editor_config = editor_config(&self.settings);
+        self.debugger.eval_policy = crate::debugger::eval_policy(&self.settings);
         if self.focus_mode == FocusMode::Presentation {
             self.editor_config.font.size = presentation_font_size(self.settings.editor_font_size);
         }
@@ -2482,6 +2657,7 @@ impl eframe::App for DotCraftApp {
         }
         let outs = self.debugger.update(&mut self.docs);
         self.handle_debug(outs);
+        self.update_aspire();
         for (_, ev) in self.terminals.poll() {
             if let rc_term::SessionEvent::Clipboard(text) = ev {
                 ctx.copy_text(text);
@@ -2501,6 +2677,7 @@ impl eframe::App for DotCraftApp {
         }
         self.coverage.mark(&mut self.docs);
         let dark = self.dark(&ctx);
+        self.vcs.blames.author_lens = self.settings.show_code_vision && self.settings.show_code_vision_author;
         for n in self.vcs.update(&mut self.docs, dark) {
             self.notify(n, false);
         }
@@ -2517,6 +2694,7 @@ impl eframe::App for DotCraftApp {
             self.dialog = Some(crate::ui::dialogs::Dialog::DeleteBranch { name, force: true });
         }
         self.database.update();
+        self.xaml_previews.prune(&mut self.docs, &mut self.insight.problems);
         for doc in &mut self.docs.list { doc.editor.custom_templates = self.editor_workflows.templates.clone(); }
         crate::ui::frame(self, ui, editor_actions);
         crate::ui::editor_workflows::show(self, &ctx);
@@ -2536,6 +2714,7 @@ impl eframe::App for DotCraftApp {
 
     fn on_exit(&mut self) {
         self.runner.kill_all_now();
+        self.xaml_previews.stop_all();
         self.debugger.stop();
         self.insight.stop();
         self.save_all_docs();

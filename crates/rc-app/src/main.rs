@@ -12,6 +12,8 @@ mod update;
 mod convert;
 mod csharpier;
 mod debugger;
+mod remote_backend;
+mod aspire;
 mod user_secrets;
 mod docker_services;
 mod dependency_diagram;
@@ -43,6 +45,10 @@ mod shelves_tests;
 mod runner_tests;
 #[cfg(test)]
 mod debugger_tests;
+#[cfg(all(test, unix))]
+mod remote_backend_tests;
+#[cfg(test)]
+mod aspire_tests;
 #[cfg(test)]
 mod insight_tests;
 #[cfg(test)]
@@ -88,6 +94,7 @@ mod generate_targets;
 mod resource_editor;
 mod toolwindow;
 mod ui;
+mod xaml_preview;
 
 /// Opened from Finder, the app gets a bare PATH (/usr/bin:/bin:…) without what Terminal adds
 /// from /etc/paths and /etc/paths.d, such as /usr/local/share/dotnet: the tools it starts

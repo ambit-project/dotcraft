@@ -20,9 +20,9 @@ fn groups() -> Vec<(&'static str, Vec<(&'static str, Action)>)> {
         (tr("Navigate"), vec![(tr("Search Everywhere"), SearchEverywhere), (tr("Go to File…"), GotoFile), (tr("Go to Type…"), GotoClass), (tr("Go to Symbol…"), GotoSymbol), (tr("Go to Line…"), GotoLine), (tr("Back"), NavigateBack), (tr("Forward"), NavigateForward), (tr("Recent Files"), RecentFiles), (tr("Recent Locations"), RecentLocations), (tr("Go to Declaration"), GotoDeclaration), (tr("Go to Implementation"), GotoImplementation), (tr("Go to Type Declaration"), GotoTypeDeclaration), (tr("Find Usages"), FindUsages), (tr("File Structure"), FileStructure), (tr("Call Hierarchy"), CallHierarchy), (tr("Type Hierarchy"), TypeHierarchy), (tr("Toggle Bookmark"), ToggleBookmark), (tr("Toggle Bookmark with Mnemonic"), ToggleBookmarkMnemonic), (tr("Bookmarks"), ShowBookmarks)]),
         (tr("Code"), vec![(tr("Code Completion"), Complete), (tr("Parameter Info"), ParameterInfo), (tr("Quick Documentation"), QuickDoc), (tr("Show Context Actions"), ShowIntentions), (tr("Rename…"), Rename), (tr("Reformat Code"), Reformat), (tr("Insert Live Template…"), InsertLiveTemplate), (tr("Surround With…"), SurroundWith), (tr("Generate…"), Generate), (tr("Structural Search and Replace…"), StructuralSearch)]),
         (tr("Build"), vec![(tr("Build Solution"), Build)]),
-        (tr("Run"), vec![(tr("Run"), Run), (tr("Debug"), Debug), (tr("Stop"), StopRun), (tr("Run Tests"), RunTests), (tr("Step Over"), StepOver), (tr("Step Into"), StepInto), (tr("Step Out"), StepOut), (tr("Run to Cursor"), RunToCursor), (tr("Resume Program"), Resume), (tr("Evaluate Expression…"), Evaluate), (tr("Attach to Process…"), AttachProcess)]),
+        (tr("Run"), vec![(tr("Run"), Run), (tr("Debug"), Debug), (tr("Stop"), StopRun), (tr("Run Tests"), RunTests), (tr("Step Over"), StepOver), (tr("Step Into"), StepInto), (tr("Step Out"), StepOut), (tr("Run to Cursor"), RunToCursor), (tr("Resume Program"), Resume), (tr("Evaluate Expression…"), Evaluate), (tr("Attach to Process…"), AttachProcess), (tr("Open Aspire Dashboard"), OpenAspireDashboard)]),
         (tr("Tools"), vec![(tr("Settings…"), ShowSettings)]),
-        (tr("Git"), vec![(tr("Commit…"), Commit)]),
+        (tr("Git"), vec![(tr("Commit…"), Commit), (tr("Annotate with Git Blame"), AnnotateWithGitBlame)]),
         (tr("Window"), vec![(tr("Next Tab"), NextTab), (tr("Previous Tab"), PreviousTab)]),
         (tr("Help"), vec![]),
     ]
@@ -39,6 +39,7 @@ fn enabled(app: &DotCraftApp, action: Action) -> bool {
             crate::runner::ConfigKind::Godot { editor: false, .. } => app.runner.godot_csharp_project().is_some(),
             _ => false,
         }),
+        Action::OpenAspireDashboard => app.aspire_dashboard().is_some(),
         Action::StopRun => app.runner.busy() || app.docker_runs.running || app.debugger.active() || app.debugger.downloading.is_some(),
         Action::StepOver | Action::StepInto | Action::StepOut | Action::Resume | Action::Evaluate => app.debugger.stopped(),
         Action::RunToCursor => app.debugger.stopped() && document,
@@ -46,6 +47,7 @@ fn enabled(app: &DotCraftApp, action: Action) -> bool {
         Action::RunTests | Action::HideToolWindows | Action::SearchEverywhere | Action::GotoFile | Action::GotoClass | Action::GotoSymbol => app.workspace.is_some(),
         Action::StructuralSearch => app.workspace.is_some(),
         Action::Commit => app.vcs.repo.is_some(),
+        Action::AnnotateWithGitBlame => app.docs.active_doc().is_some_and(|doc| app.vcs.in_repository(&doc.path)),
         Action::ShowBookmarks => app.workspace.is_some(),
         Action::SaveAll => !app.docs.list.is_empty(),
         Action::Cut | Action::Paste => app.docs.active_doc().is_some_and(|doc| !doc.editor.read_only),
@@ -146,7 +148,9 @@ fn category_commands(app: &mut DotCraftApp, ui: &mut Ui, category: &str, actions
     }
     for (label, action) in actions {
         let shortcut = app.keymap.shortcut_text(action);
-        if theme::menu_entry(ui, crate::search::action_icon(action), label, shortcut.as_deref(), false, enabled(app, action)).clicked() {
+        // Annotate with Git Blame is checked while the active file shows its annotations.
+        let checked = action == Action::AnnotateWithGitBlame && app.docs.active_doc().is_some_and(|doc| app.vcs.blame_for.as_deref() == Some(doc.path.as_path()));
+        if theme::menu_entry(ui, crate::search::action_icon(action), label, shortcut.as_deref(), checked, enabled(app, action)).clicked() {
             app.focus_editor = true;
             let clipboard = match action {
                 Action::Copy => Some(crate::native_menu::MenuCommand::Copy),

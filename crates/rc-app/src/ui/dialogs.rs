@@ -248,7 +248,7 @@ fn settings(app: &mut DotCraftApp, ctx: &Context, draft: &mut Settings, page: &m
             let content_width = (layout.page - ui.spacing().scroll.allocated_width() - ui.spacing().scroll.bar_width - 12.0).max(40.0);
             egui::ScrollArea::new([!matches!(*page, SettingsPage::Tools | SettingsPage::VersionControl), true]).id_salt("settings_fixed_page").max_height(layout.height).min_scrolled_height(layout.height).max_width(layout.page).auto_shrink([false, false]).show(ui, |ui| ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(content_width);
-                ui.set_height(layout.height);
+                ui.set_min_height(layout.height);
                 if *page == SettingsPage::Tools {
                     settings_tools(ui, draft, app);
                     return;
@@ -309,6 +309,9 @@ fn settings(app: &mut DotCraftApp, ctx: &Context, draft: &mut Settings, page: &m
                         ui.end_row();
                         ui.label("");
                         ui.checkbox(&mut draft.show_code_vision, tr("Show Code Vision"));
+                        ui.end_row();
+                        ui.label("");
+                        ui.add_enabled(draft.show_code_vision, egui::Checkbox::new(&mut draft.show_code_vision_author, tr("Show code authors in Code Vision")));
                         ui.end_row();
                         ui.label("");
                         ui.checkbox(&mut draft.spellcheck_enabled, tr("Check spelling"));
@@ -383,12 +386,12 @@ fn settings_tools(ui: &mut Ui, draft: &mut Settings, app: &mut DotCraftApp) {
     ui.add_space(10.0);
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
     #[derive(PartialEq)]
-    enum Engine { None, Godot, Unity }
+    enum Engine { None, Godot, Unity, Debugger }
     for (label, value, engine) in [
         (tr(".NET CLI"), &mut draft.dotnet_path, Engine::None),
         (tr("Godot .NET executable"), &mut draft.godot_path, Engine::Godot),
         (tr("Roslyn language server"), &mut draft.roslyn_path, Engine::None),
-        (tr("netcoredbg debugger"), &mut draft.netcoredbg_path, Engine::None),
+        (tr("netcoredbg debugger"), &mut draft.netcoredbg_path, Engine::Debugger),
         (tr("CSharpier executable"), &mut draft.csharpier_path, Engine::None),
         (tr("Unity Editor (executable or editors folder)"), &mut draft.unity_editor_path, Engine::Unity),
     ] {
@@ -417,6 +420,14 @@ fn settings_tools(ui: &mut Ui, draft: &mut Settings, app: &mut DotCraftApp) {
             );
             let generation = tr("Unity generates the .sln and .csproj files only for the editors of its IDE packages: to update them, choose Visual Studio or Visual Studio Code there, click Regenerate project files and choose DotCraft again.");
             crate::ui::kit::note(ui, &format!("{setup}\n{generation}"));
+            ui.add_space(4.0);
+        }
+        if engine == Engine::Debugger {
+            // Rider's Debugger › Data Views options; netcoredbg itself always runs getters.
+            ui.add_space(4.0);
+            ui.checkbox(&mut draft.debugger_property_evaluation, tr("Allow property evaluation and other implicit function calls"));
+            ui.checkbox(&mut draft.debugger_method_calls, tr("Allow method calls in watches"));
+            crate::ui::kit::note(ui, tr("When disallowed, hovers, watches and the Variables tree show a link to evaluate instead of values that may run code in the program, since netcoredbg cannot read properties without running their getters."));
             ui.add_space(4.0);
         }
         if engine == Engine::Godot {
@@ -2019,16 +2030,23 @@ mod responsive_settings_tests {
                     for r in &browse {
                         assert!(r.left() >= modal.left() && r.right() <= modal.right(), "tool browse button outside modal at {size:?}: {r:?}");
                     }
+                    // Scroll step by step until the last row is above the footer (scrolling to the
+                    // very end would hide it behind the page header: notes follow it).
                     harness.input_mut().events.push(egui::Event::PointerMoved(browse[0].center()));
-                    harness.input_mut().events.push(egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: vec2(0.0, -1000.0),
-                        phase: egui::TouchPhase::Move,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                    harness.run_steps(20);
-                    let last = harness.get_all_by_label(tr("Browse…")).last().unwrap().rect();
                     let ok_top = harness.get_by_label(tr("OK")).rect().top();
+                    for _ in 0..100 {
+                        if harness.get_all_by_label(tr("Browse…")).last().unwrap().rect().bottom() <= ok_top - 24.0 {
+                            break;
+                        }
+                        harness.input_mut().events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -20.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                        harness.run_steps(10);
+                    }
+                    let last = harness.get_all_by_label(tr("Browse…")).last().unwrap().rect();
                     assert!(last.top() >= modal.top() && last.bottom() <= ok_top, "last tool row not scrollable into view at {size:?}: {last:?}, footer at {ok_top}");
                 }
                 widths.push(modal.width());
@@ -2052,22 +2070,22 @@ mod responsive_settings_tests {
             let start = harness.get(field()).rect();
             let first_browse = harness.get_all_by_label(tr("Browse…")).next().unwrap().rect().center();
             harness.input_mut().events.push(egui::Event::PointerMoved(first_browse));
+            // Scroll down until the field comes into view above the footer (scrolling to the
+            // very end would hide it again behind the page header: notes follow it).
             let ok_top = harness.get_by_label(tr("OK")).rect().top();
-            // Scroll until the field is in view; more settings may follow it on the page.
-            for _ in 0..60 {
-                // Clear of the footer's spacing, where the scroll area clips.
-                if harness.get(field()).rect().bottom() + 40.0 <= ok_top {
+            for _ in 0..100 {
+                // The scroll area ends a little above the footer.
+                if harness.get(field()).rect().bottom() <= ok_top - 24.0 {
                     break;
                 }
                 harness.input_mut().events.push(egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, -30.0),
+                    delta: vec2(0.0, -20.0),
                     phase: egui::TouchPhase::Move,
                     modifiers: egui::Modifiers::NONE,
                 });
-                harness.run_steps(3);
+                harness.run_steps(10);
             }
-            harness.run_steps(5);
             let rect = harness.get(field()).rect();
             assert!(rect.top() >= modal.top() && rect.bottom() <= ok_top && rect.left() >= modal.left() && rect.right() <= modal.right(), "Unity field hidden at {size:?}: {rect:?} (started at {start:?}, footer at {ok_top})");
             assert!(rect.width() > 60.0, "Unity field too narrow at {size:?}: {rect:?}");
